@@ -1,0 +1,262 @@
+extends "res://Scripts/enemy_base.gd"
+
+@onready var animated_sprite_2d: AnimatedSprite2D = $AnimatedSprite2D
+@onready var attack_area: Area2D = $AttackArea
+
+
+func _ready() -> void:
+	max_health = 120
+	damage = 10
+	# Detection range - skeleton detects player at medium range
+	detection_range = 150.0
+	# Movement speed
+	speed = 80.0
+	# Wandering distance
+	wander_range = 150.0
+	# Wander speed (slower than chase speed)
+	wander_speed = 50.0
+	# Wandering duration
+	wander_duration = 2.0
+	super._ready()
+	
+	# Initialize wandering (start_position and wander_target are set in super._ready())
+	wander_target = global_position
+	wander_timer = wander_duration
+	
+	# Connect attack area signal if not already connected
+	if has_node("AttackArea"):
+		var attack_area = get_node("AttackArea")
+		if attack_area is Area2D:
+			if not attack_area.body_entered.is_connected(_on_attack_area_body_entered):
+				attack_area.body_entered.connect(_on_attack_area_body_entered)
+
+func _physics_process(delta: float) -> void:
+	if is_dead:
+		return
+	if not is_on_floor():
+		velocity += get_gravity() * delta
+	
+	if player:
+		var dist = global_position.distance_to(player.global_position)
+		
+		# Attack range - stop and attack
+		if dist <= attack_range:
+			velocity.x = 0
+			if can_attack and not is_attacking:
+				attack()
+				can_attack = false
+				get_tree().create_timer(attack_cooldown).timeout.connect(func(): can_attack = true)
+		# Detection range - chase player
+		elif dist < detection_range:
+			var dir = (player.global_position - global_position).normalized()
+			if not is_attacking:
+				velocity.x = dir.x * speed
+			# Reset wander timer when player detected
+			wander_timer = wander_duration
+		# Too far - wander around
+		else:
+			_handle_wandering(delta)
+	else:
+		# No player found - wander around
+		_handle_wandering(delta)
+	
+	# Flip sprite based on movement direction
+	if velocity.x > 0.1:
+		animated_sprite_2d.flip_h = false  # Moving right (positive x)
+	elif velocity.x < -0.1:
+		animated_sprite_2d.flip_h = true   # Moving left (negative x)
+	
+	_update_animations()
+	move_and_slide()
+
+func attack() -> void:
+	is_attacking = true
+	has_attacked_this_animation = false
+	
+	# Face the player before attacking
+	if player:
+		var dir_to_player = (player.global_position - global_position).normalized()
+		if dir_to_player.x < 0:
+			animated_sprite_2d.flip_h = true  # Player is to the left, face left
+		elif dir_to_player.x > 0:
+			animated_sprite_2d.flip_h = false  # Player is to the right, face right
+	
+	# Play attack animation (skeleton has attack-1 and attack-2)
+	if animated_sprite_2d.sprite_frames.has_animation("attack-1"):
+		animated_sprite_2d.sprite_frames.set_animation_loop("attack-1", false)
+		animated_sprite_2d.play("attack-1")
+	elif animated_sprite_2d.sprite_frames.has_animation("attack-2"):
+		animated_sprite_2d.sprite_frames.set_animation_loop("attack-2", false)
+		animated_sprite_2d.play("attack-2")
+	elif animated_sprite_2d.sprite_frames.has_animation("attack"):
+		animated_sprite_2d.sprite_frames.set_animation_loop("attack", false)
+		animated_sprite_2d.play("attack")
+	
+	# Enable attack area monitoring
+	if has_node("AttackArea"):
+		var attack_area = get_node("AttackArea")
+		if attack_area is Area2D:
+			attack_area.monitoring = true
+			# Calculate animation duration and deal damage in the middle
+			_start_attack_damage_check()
+
+func _check_attack_hit() -> void:
+	if has_attacked_this_animation or not has_node("AttackArea"):
+		return
+	
+	var attack_area = get_node("AttackArea")
+	if not attack_area is Area2D:
+		return
+	
+	var bodies = attack_area.get_overlapping_bodies()
+	for body in bodies:
+		if body.is_in_group("Player") or body.name == "Player":
+			if body.has_method("take_damage"):
+				body.take_damage(damage)
+				has_attacked_this_animation = true
+				break
+
+func _start_attack_damage_check() -> void:
+	# Calculate the middle of the attack animation
+	var anim_name = animated_sprite_2d.animation
+	var anim_duration = 0.0
+	
+	if animated_sprite_2d.sprite_frames and animated_sprite_2d.sprite_frames.has_animation(anim_name):
+		# Get frame count
+		var frame_count = animated_sprite_2d.sprite_frames.get_frame_count(anim_name)
+		# Get frame duration (assuming all frames have same duration, get first frame)
+		var frame_duration = animated_sprite_2d.sprite_frames.get_frame_duration(anim_name, 0) if frame_count > 0 else 1.0
+		# Get animation speed
+		var anim_speed = animated_sprite_2d.sprite_frames.get_animation_speed(anim_name)
+		
+		# Calculate total animation duration: (frame_count * frame_duration) / speed
+		if anim_speed > 0:
+			anim_duration = (frame_count * frame_duration) / anim_speed
+		else:
+			anim_duration = frame_count * frame_duration
+		
+		# Deal damage at the middle of the animation
+		var middle_time = anim_duration / 2.0
+		get_tree().create_timer(middle_time).timeout.connect(func(): 
+			if is_attacking and not has_attacked_this_animation:
+				_check_attack_hit()
+		)
+	else:
+		# Fallback: check after 0.6 seconds (approximate middle)
+		get_tree().create_timer(0.6).timeout.connect(func(): 
+			if is_attacking and not has_attacked_this_animation:
+				_check_attack_hit()
+		)
+
+func _on_attack_area_body_entered(body: Node2D) -> void:
+	if is_attacking and not has_attacked_this_animation:
+		if body.is_in_group("Player") or body.name == "Player":
+			if body.has_method("take_damage"):
+				body.take_damage(damage)
+				has_attacked_this_animation = true
+
+func take_damage(amount: int) -> void:
+	if is_dead:
+		return
+	
+	# Cancel all current animations and states
+	is_attacking = false
+	has_attacked_this_animation = false
+	is_hit = true  # Set hit flag to prevent other animations
+	velocity.x = 0  # Stop movement
+	
+	# Disable attack area if active
+	if has_node("AttackArea"):
+		var attack_area = get_node("AttackArea")
+		if attack_area is Area2D:
+			attack_area.monitoring = false
+	
+	# Stop any current animation and play hit animation immediately
+	if animated_sprite_2d and animated_sprite_2d.sprite_frames:
+		# Try different hit animation names
+		var hit_anims = ["hurt", "hit", "damage"]
+		var played_hit = false
+		for anim_name in hit_anims:
+			if animated_sprite_2d.sprite_frames.has_animation(anim_name):
+				animated_sprite_2d.sprite_frames.set_animation_loop(anim_name, false)
+				animated_sprite_2d.play(anim_name)
+				played_hit = true
+				break
+		
+		# If no hit animation found, stop current animation
+		if not played_hit:
+			animated_sprite_2d.stop()
+	
+	current_health -= amount
+	if current_health <= 0:
+		die()
+
+func _handle_wandering(delta: float) -> void:
+	if is_attacking:
+		velocity.x = 0
+		return
+	
+	wander_timer -= delta
+	
+	# Check if we've reached the wander target or timer expired
+	var dist_to_target = global_position.distance_to(wander_target)
+	if dist_to_target < 10.0 or wander_timer <= 0.0:
+		# Pick a new wander target near start position
+		var angle = randf() * TAU
+		var distance = randf_range(30.0, wander_range)
+		wander_target = start_position + Vector2(cos(angle), sin(angle)) * distance
+		wander_timer = wander_duration + randf_range(-0.5, 0.5)
+	
+	# Move towards wander target
+	var dir = (wander_target - global_position).normalized()
+	velocity.x = dir.x * wander_speed
+	# Note: Sprite flipping is handled in _physics_process based on velocity.x
+
+func _update_animations() -> void:
+	if not has_node("AnimatedSprite2D"):
+		return
+	
+	var sprite = get_node("AnimatedSprite2D")
+	if not sprite.sprite_frames:
+		return
+	
+	# Don't update animations if playing hit animation
+	if is_hit:
+		return
+	
+	# Play appropriate animation
+	if is_attacking:
+		# Attack animation is handled in attack() method
+		pass
+	elif abs(velocity.x) > 0.1:
+		# Moving - play walk animation
+		if sprite.sprite_frames.has_animation("walk"):
+			sprite.play("walk")
+		elif sprite.sprite_frames.has_animation("run"):
+			sprite.play("run")
+	else:
+		# Idle when stationary
+		if sprite.sprite_frames.has_animation("idle"):
+			sprite.play("idle")
+
+func _on_animation_finished() -> void:
+	if not has_node("AnimatedSprite2D"):
+		return
+	
+	var sprite = get_node("AnimatedSprite2D")
+	var current_anim = sprite.animation
+	
+	# Check if hit animation finished
+	if current_anim in ["hit", "hurt", "damage"]:
+		is_hit = false
+		return
+	
+	# Check if attack animation finished
+	if is_attacking:
+		is_attacking = false
+		has_attacked_this_animation = false
+		# Disable attack area after animation
+		if has_node("AttackArea"):
+			var attack_area = get_node("AttackArea")
+			if attack_area is Area2D:
+				attack_area.monitoring = false
